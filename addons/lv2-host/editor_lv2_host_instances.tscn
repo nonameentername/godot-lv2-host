@@ -63,7 +63,7 @@ text = "Create"
 layout_mode = 2
 size_flags_vertical = 3
 theme_override_styles/panel = SubResource("StyleBoxFlat_4kl8x")
-vertical_scroll_mode = 0
+vertical_scroll_mode = 1
 
 [node name="Lv2HBox" type="HBoxContainer" parent="Lv2Scroll" unique_id=840350317]
 layout_mode = 2

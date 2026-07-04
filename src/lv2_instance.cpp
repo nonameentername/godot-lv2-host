@@ -63,7 +63,7 @@ Lv2Instance::Lv2Instance() {
 void Lv2Instance::configure() {
     lock();
 
-    //TODO: unlock and return on error
+    // TODO: unlock and return on error
     if (!lv2_host->find_plugin(std::string(uri.ascii()))) {
         std::cerr << "Plugin not found: " << uri.ascii() << "\n";
     }
@@ -87,7 +87,7 @@ void Lv2Instance::configure() {
 
     for (int i = 0; i < lv2_host->get_input_control_count(); i++) {
         const LilvControl *control = lv2_host->get_input_control(i);
-        Lv2Control *lv2_control = memnew(Lv2Control);
+        Ref<Lv2Control> lv2_control = memnew(Lv2Control);
         lv2_control->set_index(i);
         lv2_control->set_symbol(control->symbol.c_str());
         lv2_control->set_name(control->name.c_str());
@@ -111,7 +111,7 @@ void Lv2Instance::configure() {
 
     for (int i = 0; i < lv2_host->get_output_control_count(); i++) {
         const LilvControl *control = lv2_host->get_output_control(i);
-        Lv2Control *lv2_control = memnew(Lv2Control);
+        Ref<Lv2Control> lv2_control = memnew(Lv2Control);
         lv2_control->set_index(i);
         lv2_control->set_symbol(control->symbol.c_str());
         lv2_control->set_name(control->name.c_str());

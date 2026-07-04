@@ -71,6 +71,7 @@ offset_left = 17.0
 offset_top = 192.0
 offset_right = 225.0
 offset_bottom = 212.0
+search_bar_enabled = true
 
 [node name="Lv2Player" type="AudioStreamPlayer" parent="." unique_id=1178477859]
 stream = SubResource("AudioStreamLv2_ig7tw")

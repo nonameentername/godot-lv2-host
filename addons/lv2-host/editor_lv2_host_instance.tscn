@@ -104,7 +104,7 @@ mouse_filter = 1
 layout_mode = 2
 
 [node name="Channels" type="BoxContainer" parent="VBoxContainer/HBoxContainer2" unique_id=732299869]
-custom_minimum_size = Vector2(128, 128)
+custom_minimum_size = Vector2(128, 0)
 layout_mode = 2
 
 [node name="Slider" type="VSlider" parent="VBoxContainer/HBoxContainer2/Channels" unique_id=364452004]

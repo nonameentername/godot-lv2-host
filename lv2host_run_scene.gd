@@ -14,7 +14,7 @@ func _init():
 
 
 func on_layout_changed():
-	print ('layout_changed')
+	print("layout_changed")
 
 
 func on_ready(_name):
@@ -23,4 +23,4 @@ func on_ready(_name):
 	plugin.note_on(0, 0, 64, 64)
 	plugin.note_off(0, 0, 64)
 
-	print ('it works!')
+	print("it works!")

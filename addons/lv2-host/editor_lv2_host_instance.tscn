@@ -163,6 +163,7 @@ editable = false
 custom_minimum_size = Vector2(128, 0)
 layout_mode = 2
 fit_to_longest_item = false
+search_bar_enabled = true
 
 [node name="RightHBox" type="HBoxContainer" parent="VBoxContainer/HBoxContainer3" unique_id=1756651769]
 layout_mode = 2

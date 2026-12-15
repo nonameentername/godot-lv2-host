@@ -104,9 +104,7 @@ Ref<AudioEffectInstance> AudioEffectGetLv2Channel::_instantiate() {
     return ins;
 }
 
-void AudioEffectGetLv2ChannelInstance::_process(const void *p_src_frames, AudioFrame *p_dst_frames, int p_frame_count) {
-    AudioFrame *src_frames = (AudioFrame *)p_src_frames;
-
+void AudioEffectGetLv2ChannelInstance::_process(const AudioFrame *p_src_frames, AudioFrame *p_dst_frames, int p_frame_count) {
     if (temp_buffer.size() != p_frame_count) {
         temp_buffer.resize(p_frame_count);
     }
@@ -119,8 +117,8 @@ void AudioEffectGetLv2ChannelInstance::_process(const void *p_src_frames, AudioF
     }
 
     for (int i = 0; i < p_frame_count; i++) {
-        p_dst_frames[i].left = (1 - base->mix) * src_frames[i].left + (base->mix) * temp_buffer[i].left;
-        p_dst_frames[i].right = (1 - base->mix) * src_frames[i].left + (base->mix) * temp_buffer[i].right;
+        p_dst_frames[i].left = (1 - base->mix) * p_src_frames[i].left + (base->mix) * temp_buffer[i].left;
+        p_dst_frames[i].right = (1 - base->mix) * p_src_frames[i].right + (base->mix) * temp_buffer[i].right;
     }
 }
 

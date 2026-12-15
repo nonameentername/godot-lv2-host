@@ -107,7 +107,7 @@ void Lv2Server::initialize() {
     if (lv2_path.length() > 0 && lv2_path.is_absolute_path()) {
         lv2_path = ProjectSettings::get_singleton()->globalize_path(lv2_path);
 
-        LilvNode *lv2_node_path = lilv_new_string(world, lv2_path.ascii());
+        LilvNode *lv2_node_path = lilv_new_string(world, lv2_path.ascii().get_data());
         lilv_world_set_option(world, LILV_OPTION_LV2_PATH, lv2_node_path);
         lilv_node_free(lv2_node_path);
     }

@@ -40,7 +40,7 @@ Lv2Instance::Lv2Instance() {
     if (lv2_path.length() > 0 && lv2_path.is_absolute_path()) {
         lv2_path = ProjectSettings::get_singleton()->globalize_path(lv2_path);
 
-        LilvNode *lv2_node_path = lilv_new_string(world, lv2_path.ascii());
+        LilvNode *lv2_node_path = lilv_new_string(world, lv2_path.ascii().get_data());
         lilv_world_set_option(world, LILV_OPTION_LV2_PATH, lv2_node_path);
         lilv_node_free(lv2_node_path);
     }
@@ -64,8 +64,8 @@ void Lv2Instance::configure() {
     lock();
 
     // TODO: unlock and return on error
-    if (!lv2_host->find_plugin(std::string(uri.ascii()))) {
-        std::cerr << "Plugin not found: " << uri.ascii() << "\n";
+    if (!lv2_host->find_plugin(std::string(uri.ascii().get_data()))) {
+        std::cerr << "Plugin not found: " << uri.ascii().get_data() << "\n";
     }
 
     if (!lv2_host->instantiate()) {
@@ -257,7 +257,7 @@ int Lv2Instance::process_sample(AudioFrame *p_buffer, float p_rate, int p_frames
     return p_frames;
 }
 
-void Lv2Instance::set_channel_sample(AudioFrame *p_buffer, float p_rate, int p_frames, int left, int right) {
+void Lv2Instance::set_channel_sample(const AudioFrame *p_buffer, float p_rate, int p_frames, int left, int right) {
     bool has_left_channel = left >= 0 && left < input_channels.size();
     bool has_right_channel = right >= 0 && right < input_channels.size();
 
@@ -594,7 +594,7 @@ TypedArray<String> Lv2Instance::get_presets() {
 }
 
 void Lv2Instance::load_preset(String p_preset) {
-    lv2_host->load_preset(std::string(p_preset.ascii()));
+    lv2_host->load_preset(std::string(p_preset.ascii().get_data()));
 }
 
 double Lv2Instance::get_time_since_last_mix() {

@@ -103,17 +103,15 @@ Ref<AudioEffectInstance> AudioEffectSetLv2Channel::_instantiate() {
     return ins;
 }
 
-void AudioEffectSetLv2ChannelInstance::_process(const void *p_src_frames, AudioFrame *p_dst_frames, int p_frame_count) {
-    AudioFrame *src_frames = (AudioFrame *)p_src_frames;
-
+void AudioEffectSetLv2ChannelInstance::_process(const AudioFrame *p_src_frames, AudioFrame *p_dst_frames, int p_frame_count) {
     for (int i = 0; i < p_frame_count; i++) {
         if (base->forward_audio) {
-            p_dst_frames[i] = src_frames[i];
+            p_dst_frames[i] = p_src_frames[i];
         } else {
             p_dst_frames[i].left = 0;
             p_dst_frames[i].right = 0;
         }
-        if (src_frames[i].left > 0 || src_frames[i].right > 0) {
+        if (p_src_frames[i].left > 0 || p_src_frames[i].right > 0) {
             has_data = true;
         }
     }
@@ -125,7 +123,7 @@ void AudioEffectSetLv2ChannelInstance::_process(const void *p_src_frames, AudioF
     Lv2Instance *instance = Lv2Server::get_singleton()->get_instance(base->get_instance_name());
     if (instance != NULL) {
         int p_rate = 1;
-        instance->set_channel_sample(src_frames, p_rate, p_frame_count, base->channel_left, base->channel_right);
+        instance->set_channel_sample(p_src_frames, p_rate, p_frame_count, base->channel_left, base->channel_right);
     }
 }
 

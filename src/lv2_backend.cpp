@@ -1,0 +1,344 @@
+#include "lv2_host.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace {
+
+struct Lv2BackendState {
+    std::mutex mutex;
+    std::string search_path;
+    lv2_backend::LilvWorldPtr world;
+
+    lv2_backend::LilvWorldPtr get_world() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!world) {
+            world = lv2_backend::create_and_load_world(search_path);
+        }
+        return world;
+    }
+
+    void set_search_path(const char *path) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const std::string next = path ? path : "";
+        if (next != search_path || !world) {
+            search_path = next;
+            world = lv2_backend::create_and_load_world(search_path);
+        }
+    }
+};
+
+char *dup_cstr(const std::string &s) {
+    char *copy = static_cast<char *>(std::malloc(s.size() + 1));
+    if (copy) {
+        std::memcpy(copy, s.c_str(), s.size() + 1);
+    }
+    return copy;
+}
+
+// --- Instance vtable wrappers ---
+
+int lv2_inst_load_plugin(void *user_data, const char *uri) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return (inst && uri && inst->load_plugin(uri)) ? 1 : 0;
+}
+
+int lv2_inst_prepare(void *user_data, int32_t max_frames) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return (inst && inst->prepare(max_frames)) ? 1 : 0;
+}
+
+int lv2_inst_activate(void *user_data) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return (inst && inst->activate()) ? 1 : 0;
+}
+
+void lv2_inst_deactivate(void *user_data) {
+    if (auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data)) {
+        inst->deactivate();
+    }
+}
+
+int lv2_inst_perform(void *user_data, int32_t frames) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return inst ? inst->perform(frames) : 0;
+}
+
+int32_t lv2_inst_get_in_ch(void *user_data) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return inst ? inst->get_input_channel_count() : 0;
+}
+
+int32_t lv2_inst_get_out_ch(void *user_data) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return inst ? inst->get_output_channel_count() : 0;
+}
+
+float *lv2_inst_get_in_buf(void *user_data, int32_t ch) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return inst ? inst->get_input_channel_buffer(ch) : nullptr;
+}
+
+float *lv2_inst_get_out_buf(void *user_data, int32_t ch) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return inst ? inst->get_output_channel_buffer(ch) : nullptr;
+}
+
+int32_t lv2_inst_get_in_midi(void *user_data) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return inst ? inst->get_input_midi_count() : 0;
+}
+
+int32_t lv2_inst_get_out_midi(void *user_data) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return inst ? inst->get_output_midi_count() : 0;
+}
+
+void lv2_inst_write_midi_in(void *user_data, int32_t bus, const AudioPluginHostMidiEvent *event) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    if (inst && event) {
+        inst->write_midi_in(bus, *event);
+    }
+}
+
+int lv2_inst_read_midi_out(void *user_data, int32_t bus, AudioPluginHostMidiEvent *out_event) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return (inst && out_event && inst->read_midi_out(bus, *out_event)) ? 1 : 0;
+}
+
+int32_t lv2_inst_get_in_param_count(void *user_data) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return inst ? inst->get_input_parameter_count() : 0;
+}
+
+int32_t lv2_inst_get_out_param_count(void *user_data) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return inst ? inst->get_output_parameter_count() : 0;
+}
+
+int lv2_inst_get_in_param_info(void *user_data, int32_t index, AudioPluginHostParamInfo *out_info) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return (inst && inst->get_input_parameter_info(index, out_info)) ? 1 : 0;
+}
+
+int lv2_inst_get_out_param_info(void *user_data, int32_t index, AudioPluginHostParamInfo *out_info) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return (inst && inst->get_output_parameter_info(index, out_info)) ? 1 : 0;
+}
+
+void lv2_inst_free_param_info(void *, AudioPluginHostParamInfo *info) {
+    lv2_backend::Lv2Host::free_parameter_info(info);
+}
+
+float lv2_inst_get_in_param_value(void *user_data, int32_t index) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return inst ? inst->get_input_parameter_value(index) : 0.0f;
+}
+
+void lv2_inst_set_in_param_value(void *user_data, int32_t index, float value) {
+    if (auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data)) {
+        inst->set_input_parameter_value(index, value);
+    }
+}
+
+float lv2_inst_get_out_param_value(void *user_data, int32_t index) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return inst ? inst->get_output_parameter_value(index) : 0.0f;
+}
+
+void lv2_inst_set_out_param_value(void *user_data, int32_t index, float value) {
+    if (auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data)) {
+        inst->set_output_parameter_value(index, value);
+    }
+}
+
+int lv2_inst_get_presets(void *user_data, AudioPluginHostStringList *out_presets) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    if (!inst || !out_presets) {
+        return 0;
+    }
+    const auto presets = inst->get_presets();
+    out_presets->count = presets.size();
+    out_presets->items = nullptr;
+    if (!presets.empty()) {
+        out_presets->items = static_cast<const char **>(std::calloc(presets.size(), sizeof(const char *)));
+        if (!out_presets->items) {
+            out_presets->count = 0;
+            return 0;
+        }
+        for (size_t i = 0; i < presets.size(); ++i) {
+            out_presets->items[i] = dup_cstr(presets[i]);
+        }
+    }
+    return 1;
+}
+
+void lv2_inst_free_string_list(void *, AudioPluginHostStringList *list) {
+    if (!list || !list->items) {
+        return;
+    }
+    for (size_t i = 0; i < list->count; ++i) {
+        std::free(const_cast<char *>(list->items[i]));
+    }
+    std::free(list->items);
+    list->items = nullptr;
+    list->count = 0;
+}
+
+int lv2_inst_load_preset(void *user_data, const char *preset_name) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return (inst && preset_name && inst->load_preset(preset_name)) ? 1 : 0;
+}
+
+void lv2_inst_dump_info(void *user_data) {
+    if (auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data)) {
+        inst->dump_info();
+    }
+}
+
+void lv2_inst_destroy(void *user_data) {
+    delete static_cast<lv2_backend::Lv2Host *>(user_data);
+}
+
+// --- Backend vtable wrappers ---
+
+void lv2_backend_set_search_path(void *user_data, const char *path) {
+    if (auto *state = static_cast<Lv2BackendState *>(user_data)) {
+        state->set_search_path(path);
+    }
+}
+
+int lv2_backend_can_load(void *user_data, const char *uri) {
+    auto *state = static_cast<Lv2BackendState *>(user_data);
+    if (!state || !uri || uri[0] == '\0') {
+        return 0;
+    }
+    auto world = state->get_world();
+    return lv2_backend::world_has_plugin(world.get(), uri) ? 1 : 0;
+}
+
+int lv2_backend_get_plugins(void *user_data, int include_names, AudioPluginHostPluginList *out_list) {
+    auto *state = static_cast<Lv2BackendState *>(user_data);
+    if (!state || !out_list) {
+        return 0;
+    }
+    auto world = state->get_world();
+    const auto plugins = lv2_backend::list_world_plugins(world.get(), include_names != 0);
+    out_list->count = plugins.size();
+    out_list->items = nullptr;
+    if (!plugins.empty()) {
+        out_list->items =
+            static_cast<AudioPluginHostPluginInfo *>(std::calloc(plugins.size(), sizeof(AudioPluginHostPluginInfo)));
+        if (!out_list->items) {
+            out_list->count = 0;
+            return 0;
+        }
+        for (size_t i = 0; i < plugins.size(); ++i) {
+            out_list->items[i].uri = dup_cstr(plugins[i].uri);
+            out_list->items[i].name = dup_cstr(plugins[i].name);
+            out_list->items[i].format_id = dup_cstr("lv2");
+        }
+    }
+    return 1;
+}
+
+void lv2_backend_free_plugin_list(void *, AudioPluginHostPluginList *list) {
+    if (!list || !list->items) {
+        return;
+    }
+    for (size_t i = 0; i < list->count; ++i) {
+        std::free(const_cast<char *>(list->items[i].uri));
+        std::free(const_cast<char *>(list->items[i].name));
+        std::free(const_cast<char *>(list->items[i].format_id));
+    }
+    std::free(list->items);
+    list->items = nullptr;
+    list->count = 0;
+}
+
+int lv2_backend_get_plugin_name(void *user_data, const char *uri, char *out_buf, size_t buf_size) {
+    auto *state = static_cast<Lv2BackendState *>(user_data);
+    if (!state || !uri || !out_buf || buf_size == 0) {
+        return 0;
+    }
+    auto world = state->get_world();
+    const std::string name = lv2_backend::resolve_world_plugin_name(world.get(), uri);
+    if (name.empty()) {
+        return 0;
+    }
+    std::snprintf(out_buf, buf_size, "%s", name.c_str());
+    return 1;
+}
+
+int lv2_backend_create_instance(void *user_data, double sample_rate, int32_t block_size,
+                                AudioPluginHostBackendInstance *out_inst) {
+    auto *state = static_cast<Lv2BackendState *>(user_data);
+    if (!state || !out_inst) {
+        return 0;
+    }
+
+    auto world = state->get_world();
+    auto *inst = new lv2_backend::Lv2Host(std::move(world), sample_rate, block_size);
+
+    std::memset(out_inst, 0, sizeof(*out_inst));
+    out_inst->user_data = inst;
+    out_inst->load_plugin = lv2_inst_load_plugin;
+    out_inst->prepare = lv2_inst_prepare;
+    out_inst->activate = lv2_inst_activate;
+    out_inst->deactivate = lv2_inst_deactivate;
+    out_inst->perform = lv2_inst_perform;
+    out_inst->get_input_channel_count = lv2_inst_get_in_ch;
+    out_inst->get_output_channel_count = lv2_inst_get_out_ch;
+    out_inst->get_input_channel_buffer = lv2_inst_get_in_buf;
+    out_inst->get_output_channel_buffer = lv2_inst_get_out_buf;
+    out_inst->get_input_midi_count = lv2_inst_get_in_midi;
+    out_inst->get_output_midi_count = lv2_inst_get_out_midi;
+    out_inst->write_midi_in = lv2_inst_write_midi_in;
+    out_inst->read_midi_out = lv2_inst_read_midi_out;
+    out_inst->get_input_parameter_count = lv2_inst_get_in_param_count;
+    out_inst->get_output_parameter_count = lv2_inst_get_out_param_count;
+    out_inst->get_input_parameter_info = lv2_inst_get_in_param_info;
+    out_inst->get_output_parameter_info = lv2_inst_get_out_param_info;
+    out_inst->free_parameter_info = lv2_inst_free_param_info;
+    out_inst->get_input_parameter_value = lv2_inst_get_in_param_value;
+    out_inst->set_input_parameter_value = lv2_inst_set_in_param_value;
+    out_inst->get_output_parameter_value = lv2_inst_get_out_param_value;
+    out_inst->set_output_parameter_value = lv2_inst_set_out_param_value;
+    out_inst->get_presets = lv2_inst_get_presets;
+    out_inst->free_string_list = lv2_inst_free_string_list;
+    out_inst->load_preset = lv2_inst_load_preset;
+    out_inst->dump_info = lv2_inst_dump_info;
+    out_inst->destroy = lv2_inst_destroy;
+    return 1;
+}
+
+void lv2_backend_destroy(void *user_data) {
+    delete static_cast<Lv2BackendState *>(user_data);
+}
+
+} // namespace
+
+extern "C" AUDIO_PLUGIN_HOST_BACKEND_EXPORT int audio_plugin_host_create_backend(AudioPluginHostBackend *out_backend) {
+    if (!out_backend) {
+        return 0;
+    }
+
+    auto *state = new Lv2BackendState();
+    std::memset(out_backend, 0, sizeof(*out_backend));
+    out_backend->abi_version = AUDIO_PLUGIN_HOST_BACKEND_ABI_VERSION;
+    out_backend->format_id = "lv2";
+    out_backend->display_name = "LV2";
+    out_backend->user_data = state;
+    out_backend->set_search_path = lv2_backend_set_search_path;
+    out_backend->can_load = lv2_backend_can_load;
+    out_backend->get_plugins = lv2_backend_get_plugins;
+    out_backend->free_plugin_list = lv2_backend_free_plugin_list;
+    out_backend->get_plugin_name = lv2_backend_get_plugin_name;
+    out_backend->create_instance = lv2_backend_create_instance;
+    out_backend->destroy = lv2_backend_destroy;
+    return 1;
+}

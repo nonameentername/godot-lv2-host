@@ -1,6 +1,8 @@
 #ifndef LV2_HOST_H
 #define LV2_HOST_H
 
+#include "audio_plugin_host_backend.h"
+
 #include <lv2/atom/atom.h>
 #include <lv2/atom/forge.h>
 #include <lv2/buf-size/buf-size.h>
@@ -21,33 +23,37 @@
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
-#include "lv2_circular_buffer.h"
-
-namespace godot {
-
-const int MIDI_BUFFER_SIZE = 2048;
+namespace lv2_backend {
 
 struct URIDs {
-    LV2_URID atom_Int{}, atom_Float{};
+    LV2_URID atom_Int{};
+    LV2_URID atom_Float{};
     LV2_URID param_sr{};
-    LV2_URID buf_nom{}, buf_min{}, buf_max{}, buf_seq{};
-    LV2_URID atom_Sequence{}, atom_FrameTime{}, midi_MidiEvent{};
-    LV2_URID log_Error{}, log_Warning{}, log_Note{}, log_Trace{};
-};
-
-struct CtrlSet {
-    uint32_t index{};
-    float value{};
+    LV2_URID buf_nom{};
+    LV2_URID buf_min{};
+    LV2_URID buf_max{};
+    LV2_URID buf_seq{};
+    LV2_URID atom_Sequence{};
+    LV2_URID atom_FrameTime{};
+    LV2_URID midi_MidiEvent{};
+    LV2_URID log_Error{};
+    LV2_URID log_Warning{};
+    LV2_URID log_Note{};
+    LV2_URID log_Trace{};
 };
 
 struct AtomIn {
     uint32_t index{};
     bool midi{};
-    std::vector<std::max_align_t> buf; // aligned storage
+    std::vector<std::max_align_t> buf;
     LV2_Atom_Sequence *seq{nullptr};
     LV2_Atom_Forge forge{};
 };
@@ -55,71 +61,87 @@ struct AtomIn {
 struct AtomOut {
     uint32_t index{};
     bool midi{};
-    std::vector<std::max_align_t> buf; // aligned storage
+    std::vector<std::max_align_t> buf;
     LV2_Atom_Sequence *seq{nullptr};
 };
 
-struct MidiEvent {
-    static constexpr const uint32_t DATA_SIZE = 3;
-
-    int frame{};
-    uint8_t data[DATA_SIZE];
-    int size = DATA_SIZE;
-};
-
-struct LilvControl {
-    int index;
+struct Lv2Control {
+    uint32_t port_index{};
     std::string symbol;
     std::string name;
     std::string unit;
-    int def;
-    int min;
-    int max;
-    bool logarithmic;
-    bool integer;
-    bool enumeration;
-    bool toggle;
+    float def{};
+    float min{};
+    float max{};
+    bool logarithmic{};
+    bool integer{};
+    bool enumeration{};
+    bool toggle{};
     std::vector<std::pair<std::string, float>> choices;
 };
 
-struct LilvPluginInfo {
+struct Lv2PluginInfo {
     std::string uri;
     std::string name;
 };
 
+struct LilvWorldDeleter {
+    void operator()(LilvWorld *w) const {
+        if (w) {
+            lilv_world_free(w);
+        }
+    }
+};
+
+using LilvWorldPtr = std::shared_ptr<LilvWorld>;
+
+LilvWorldPtr create_and_load_world(const std::string &search_path);
+std::vector<Lv2PluginInfo> list_world_plugins(LilvWorld *world, bool include_names);
+bool world_has_plugin(LilvWorld *world, const std::string &uri);
+std::string resolve_world_plugin_name(LilvWorld *world, const std::string &uri);
+
 class Lv2Host {
 private:
-    // lv2:state helpers
     static char *s_state_abs_path(LV2_State_Map_Path_Handle, const char *p);
     static char *s_state_abspath_to_abstract(LV2_State_Map_Path_Handle, const char *abs);
     static char *s_state_make_path(LV2_State_Make_Path_Handle, const char *leaf);
     static void s_state_free_path(LV2_State_Free_Path_Handle, char *p);
 
-    // helpers
     std::string port_symbol(const LilvPort *cport) const;
-
     uint32_t lookup_port_index_by_symbol(const char *sym) const;
+    void init_nodes();
+    void free_nodes();
+    void clear_port_buffers();
+    void cleanup_instance();
 
-    // config
-    double sr{};
-    uint32_t seq_bytes{};
+    double sr{48000.0};
+    int32_t max_frames{1024};
+    uint32_t seq_bytes{4096};
+    bool active{false};
 
-    // LILV objects
+    LilvWorldPtr world_owner;
     LilvWorld *world{nullptr};
     const LilvPlugins *plugins{nullptr};
     const LilvPlugin *plugin{nullptr};
     LilvInstance *inst{nullptr};
     const LV2_Descriptor *desc{nullptr};
 
-    // nodes
-    LilvNode *AUDIO{}, *CONTROL{}, *CV{}, *INPUT{}, *OUTPUT{};
-    LilvNode *ATOM{}, *SEQUENCE{}, *BUFTYPE{}, *SUPPORTS{}, *MIDI_EVENT{}, *PRESETS{};
+    LilvNode *AUDIO{nullptr};
+    LilvNode *CONTROL{nullptr};
+    LilvNode *CV{nullptr};
+    LilvNode *INPUT{nullptr};
+    LilvNode *OUTPUT{nullptr};
+    LilvNode *ATOM{nullptr};
+    LilvNode *SEQUENCE{nullptr};
+    LilvNode *BUFTYPE{nullptr};
+    LilvNode *SUPPORTS{nullptr};
+    LilvNode *MIDI_EVENT{nullptr};
+    LilvNode *PRESETS{nullptr};
 
-    uint32_t num_ports{};
-    uint32_t num_audio_in{};
-    uint32_t num_audio_out{};
+    uint32_t num_ports{0};
+    uint32_t num_audio_in{0};
+    uint32_t num_audio_out{0};
 
-    // URID map + storage
     LV2_URID_Map map{};
     LV2_Feature feat_map{};
     LV2_URID next_urid{1};
@@ -127,20 +149,19 @@ private:
     std::unordered_map<LV2_URID, std::string> rev;
     std::unordered_map<std::string, uint32_t> symbol_to_index;
 
-    // URID unmap
     LV2_URID_Unmap unmap{};
     LV2_Feature feat_unmap{};
 
-    // URIDs
     URIDs urids{};
 
-    // Options
-    float sr_f{};
-    uint32_t nom{}, min{}, max{}, seq{};
+    float sr_f{48000.0f};
+    uint32_t nom{1024};
+    uint32_t min_blk{1024};
+    uint32_t max_blk{1024};
+    uint32_t seq{4096};
     LV2_Options_Option opts[6]{};
     LV2_Feature feat_opts{};
 
-    // Optional features
     LV2_Feature feat_buf_fixed{};
     LV2_Feature feat_buf_bounded{};
     LV2_Feature feat_buf_pow2{};
@@ -157,44 +178,36 @@ private:
 
     const LV2_Feature *features[12]{};
 
-    // Ports / buffers
     std::vector<float *> port_buffers;
     std::vector<uint32_t> control_scalar_ports;
     std::vector<float *> cv_heap;
 
-    std::vector<std::vector<float>> audio;
-    std::vector<float *> audio_ptrs;
+    std::vector<std::vector<float>> audio_in_buffers;
+    std::vector<std::vector<float>> audio_out_buffers;
     std::vector<float *> audio_in_ptrs;
     std::vector<float *> audio_out_ptrs;
-    uint32_t channels{};
 
-    // Atom ports
     std::vector<AtomIn> atom_inputs;
     std::vector<AtomOut> atom_outputs;
-    uint32_t seq_capacity_hint{}; // BYTES
+    uint32_t seq_capacity_hint{4096};
 
-    // Midi buffers
-    std::vector<Lv2CircularBuffer<int>> midi_input_buffer;
-    std::vector<Lv2CircularBuffer<int>> midi_output_buffer;
+    std::mutex midi_in_mutex;
+    std::vector<std::deque<AudioPluginHostMidiEvent>> midi_in_queues;
+    std::mutex midi_out_mutex;
+    std::vector<std::deque<AudioPluginHostMidiEvent>> midi_out_queues;
 
-    std::vector<LilvControl> control_inputs;
-    std::vector<LilvControl> control_outputs;
+    std::vector<Lv2Control> control_inputs;
+    std::vector<Lv2Control> control_outputs;
 
-    // CLI overrides
-    std::vector<std::pair<std::string, float>> cli_sets;
-
-    // URID map/unmap
     static LV2_URID s_map_cb(LV2_URID_Map_Handle, const char *uri);
     static const char *s_unmap_cb(LV2_URID_Unmap_Handle, LV2_URID urid);
     LV2_URID map_uri(const char *uri);
     void premap_common_uris();
-    void rebuild_options(int p_frames);
+    void rebuild_options(int32_t p_frames);
 
-    // lv2:log
     static int s_log_printf(LV2_Log_Handle, LV2_URID type, const char *fmt, ...);
     static int s_log_vprintf(LV2_Log_Handle, LV2_URID type, const char *fmt, va_list ap);
 
-    // lv2:worker proxy
     struct WorkerState {
         const LV2_Worker_Interface *iface = nullptr;
         LV2_Handle handle = nullptr;
@@ -206,73 +219,57 @@ private:
     static LV2_Worker_Status s_schedule_work(LV2_Worker_Schedule_Handle, uint32_t size, const void *data);
     static LV2_Worker_Status s_worker_respond(LV2_Worker_Respond_Handle, uint32_t size, const void *data);
 
+    static void s_set_port_value(const char *port_symbol, void *user_data, const void *value, uint32_t size,
+                                 uint32_t type_urid);
+    void set_port_value_impl(const char *port_symbol, const void *value, uint32_t size, uint32_t type_urid);
+
+    void wire_worker_interface();
+    void rt_deliver_worker_responses();
+    void non_rt_do_worker_requests();
+
+    static bool fill_parameter_info(const Lv2Control &ctrl, int32_t index, bool is_output,
+                                    AudioPluginHostParamInfo *out_info);
+
 public:
-    Lv2Host(LilvWorld *p_world, double sr, int p_frames, uint32_t seq_bytes = 4096);
+    Lv2Host(LilvWorldPtr p_world, double sample_rate, int32_t block_size, uint32_t seq_bytes = 4096);
     ~Lv2Host();
 
     Lv2Host(const Lv2Host &) = delete;
     Lv2Host &operator=(const Lv2Host &) = delete;
 
-    bool load_world();
-
-    std::vector<LilvPluginInfo> get_plugins_info(bool include_name = false);
-    std::string get_plugin_name(std::string);
-
-    bool find_plugin(const std::string &plugin_uri);
-    bool instantiate();
-    void set_cli_control_overrides(const std::vector<std::pair<std::string, float>> &name_value_pairs);
-
-    void dump_plugin_features() const;
-    void dump_host_features() const;
-    void dump_ports() const;
-
-    bool prepare_ports_and_buffers(int p_frames);
-    void activate();
+    bool load_plugin(const std::string &plugin_uri);
+    bool prepare(int32_t p_frames);
+    bool activate();
     void deactivate();
+    int32_t perform(int32_t p_frames);
 
-    std::vector<std::string> get_presets();
-    void load_preset(std::string preset);
+    int32_t get_input_channel_count() const;
+    int32_t get_output_channel_count() const;
+    float *get_input_channel_buffer(int32_t p_channel);
+    float *get_output_channel_buffer(int32_t p_channel);
 
-    void wire_worker_interface();
+    int32_t get_input_midi_count() const;
+    int32_t get_output_midi_count() const;
+    void write_midi_in(int32_t p_bus, const AudioPluginHostMidiEvent &p_event);
+    bool read_midi_out(int32_t p_bus, AudioPluginHostMidiEvent &p_event);
 
-    int perform(int p_frames);
+    int32_t get_input_parameter_count() const;
+    int32_t get_output_parameter_count() const;
+    bool get_input_parameter_info(int32_t p_index, AudioPluginHostParamInfo *out_info) const;
+    bool get_output_parameter_info(int32_t p_index, AudioPluginHostParamInfo *out_info) const;
+    static void free_parameter_info(AudioPluginHostParamInfo *info);
 
-    int get_input_channel_count();
-    int get_output_channel_count();
+    float get_input_parameter_value(int32_t p_index) const;
+    void set_input_parameter_value(int32_t p_index, float p_value);
+    float get_output_parameter_value(int32_t p_index) const;
+    void set_output_parameter_value(int32_t p_index, float p_value);
 
-    int get_input_midi_count();
-    int get_output_midi_count();
+    std::vector<std::string> get_presets() const;
+    bool load_preset(const std::string &preset);
 
-    int get_input_control_count();
-    int get_output_control_count();
-
-    float *get_input_channel_buffer(int p_channel);
-    float *get_output_channel_buffer(int p_channel);
-
-    void write_midi_in(int p_bus, const MidiEvent &p_midi_event);
-    bool read_midi_in(int p_bus, MidiEvent &p_midi_event);
-
-    void write_midi_out(int p_bus, const MidiEvent &p_midi_event);
-    bool read_midi_out(int p_bus, MidiEvent &p_midi_event);
-
-    const LilvControl *get_input_control(int p_index);
-    const LilvControl *get_output_control(int p_index);
-
-    float get_input_control_value(int p_index);
-    float get_output_control_value(int p_index);
-
-    void set_input_control_value(int p_index, float p_value);
-    void set_output_control_value(int p_index, float p_value);
-
-    void rt_deliver_worker_responses();
-    void non_rt_do_worker_requests();
-
-    static void s_set_port_value(const char *port_symbol, void *user_data, const void *value, uint32_t size,
-                                 uint32_t type_urid);
-
-    void set_port_value_impl(const char *port_symbol, const void *value, uint32_t size, uint32_t type_urid);
+    void dump_info() const;
 };
 
-} // namespace godot
+} // namespace lv2_backend
 
-#endif
+#endif // LV2_HOST_H

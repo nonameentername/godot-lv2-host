@@ -1,0 +1,20 @@
+@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
+@prefix pset: <http://lv2plug.in/ns/ext/presets#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+<https://github.com/nonameentername/godot-lv2-host/simple_plugin>
+	a lv2:Plugin ;
+	lv2:binary <@SIMPLE_LV2_BINARY@> ;
+	rdfs:seeAlso <simple_plugin.ttl> .
+
+<https://github.com/nonameentername/godot-lv2-host/simple_plugin#preset_init>
+	a pset:Preset ;
+	lv2:appliesTo <https://github.com/nonameentername/godot-lv2-host/simple_plugin> ;
+	rdfs:label "Init" ;
+	rdfs:seeAlso <simple_plugin.ttl> .
+
+<https://github.com/nonameentername/godot-lv2-host/simple_plugin#preset_loud>
+	a pset:Preset ;
+	lv2:appliesTo <https://github.com/nonameentername/godot-lv2-host/simple_plugin> ;
+	rdfs:label "Loud" ;
+	rdfs:seeAlso <simple_plugin.ttl> .

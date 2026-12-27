@@ -1,8 +1,13 @@
 {
-  "name": "godot-lilv",
-  "version": "0.0.1",
+  "name": "godot-lv2-host",
+  "version": "0.1.0",
   "dependencies": [
-    "lilv",
-    "libsndfile"
+    {
+      "name": "audio-plugin-host",
+      "features": [
+        "cli"
+      ]
+    },
+    "lilv"
   ]
 }

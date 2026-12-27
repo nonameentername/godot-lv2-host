@@ -1,0 +1,58 @@
+@prefix atom: <http://lv2plug.in/ns/ext/atom#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
+@prefix midi: <http://lv2plug.in/ns/ext/midi#> .
+@prefix pset: <http://lv2plug.in/ns/ext/presets#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix urid: <http://lv2plug.in/ns/ext/urid#> .
+
+<https://github.com/nonameentername/godot-lv2-host/simple_plugin>
+	a lv2:Plugin, lv2:InstrumentPlugin ;
+	doap:name "Simple LV2 Synth" ;
+	doap:license <http://opensource.org/licenses/mit> ;
+	lv2:requiredFeature urid:map ;
+	lv2:optionalFeature lv2:hardRTCapable ;
+	lv2:port [
+		a lv2:InputPort, atom:AtomPort ;
+		atom:bufferType atom:Sequence ;
+		atom:supports midi:MidiEvent ;
+		lv2:index 0 ;
+		lv2:symbol "midi_in" ;
+		lv2:name "MIDI In"
+	] , [
+		a lv2:InputPort, lv2:ControlPort ;
+		lv2:index 1 ;
+		lv2:symbol "gain" ;
+		lv2:name "Gain" ;
+		lv2:default 0.25 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 1.0
+	] , [
+		a lv2:AudioPort, lv2:OutputPort ;
+		lv2:index 2 ;
+		lv2:symbol "out_l" ;
+		lv2:name "Left Output"
+	] , [
+		a lv2:AudioPort, lv2:OutputPort ;
+		lv2:index 3 ;
+		lv2:symbol "out_r" ;
+		lv2:name "Right Output"
+	] .
+
+<https://github.com/nonameentername/godot-lv2-host/simple_plugin#preset_init>
+	a pset:Preset ;
+	lv2:appliesTo <https://github.com/nonameentername/godot-lv2-host/simple_plugin> ;
+	rdfs:label "Init" ;
+	lv2:port [
+		lv2:symbol "gain" ;
+		pset:value 0.25
+	] .
+
+<https://github.com/nonameentername/godot-lv2-host/simple_plugin#preset_loud>
+	a pset:Preset ;
+	lv2:appliesTo <https://github.com/nonameentername/godot-lv2-host/simple_plugin> ;
+	rdfs:label "Loud" ;
+	lv2:port [
+		lv2:symbol "gain" ;
+		pset:value 0.75
+	] .

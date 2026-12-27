@@ -1,1 +1,1 @@
-addons/lv2-host/*
+addons/audio-plugin-host/bin/*/backends/*

@@ -120,9 +120,16 @@ LilvWorldPtr create_and_load_world(const std::string &search_path) {
     if (!world) {
         return nullptr;
     }
-    lilv_world_load_all(world.get());
     if (!search_path.empty()) {
         load_search_path_bundles(world.get(), search_path);
+        lilv_world_load_specifications(world.get());
+        lilv_world_load_plugin_classes(world.get());
+    } else if (const char *env_path = std::getenv("LV2_PATH"); env_path && env_path[0] != '\0') {
+        load_search_path_bundles(world.get(), env_path);
+        lilv_world_load_specifications(world.get());
+        lilv_world_load_plugin_classes(world.get());
+    } else {
+        lilv_world_load_all(world.get());
     }
     return world;
 }

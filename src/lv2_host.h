@@ -7,6 +7,8 @@
 #include <lv2/atom/forge.h>
 #include <lv2/buf-size/buf-size.h>
 #include <lv2/core/lv2.h>
+#include <lv2/data-access/data-access.h>
+#include <lv2/instance-access/instance-access.h>
 #include <lv2/log/log.h>
 #include <lv2/midi/midi.h>
 #include <lv2/options/options.h>
@@ -14,6 +16,7 @@
 #include <lv2/port-props/port-props.h>
 #include <lv2/presets/presets.h>
 #include <lv2/state/state.h>
+#include <lv2/ui/ui.h>
 #include <lv2/units/units.h>
 #include <lv2/urid/urid.h>
 #include <lv2/worker/worker.h>
@@ -43,6 +46,7 @@ struct URIDs {
     LV2_URID buf_seq{};
     LV2_URID atom_Sequence{};
     LV2_URID atom_FrameTime{};
+    LV2_URID atom_eventTransfer{};
     LV2_URID midi_MidiEvent{};
     LV2_URID log_Error{};
     LV2_URID log_Warning{};
@@ -221,7 +225,53 @@ private:
 
     static void s_set_port_value(const char *port_symbol, void *user_data, const void *value, uint32_t size,
                                  uint32_t type_urid);
+    static const void *s_get_port_value(const char *port_symbol, void *user_data, uint32_t *size, uint32_t *type);
     void set_port_value_impl(const char *port_symbol, const void *value, uint32_t size, uint32_t type_urid);
+    const void *get_port_value_impl(const char *port_symbol, uint32_t *size, uint32_t *type) const;
+
+    struct QueuedAtomEvent {
+        uint32_t port_index{};
+        std::vector<uint8_t> data;
+    };
+
+    std::mutex ui_atom_mutex;
+    std::deque<QueuedAtomEvent> ui_to_dsp_atoms;
+    std::deque<QueuedAtomEvent> dsp_to_ui_atoms;
+
+    struct UiState {
+        bool open = false;
+        bool floating = false;
+        void *lib_handle = nullptr;
+        const LV2UI_Descriptor *desc = nullptr;
+        LV2UI_Handle handle = nullptr;
+        LV2UI_Widget widget = nullptr;
+        const LV2UI_Idle_Interface *idle_iface = nullptr;
+        const LV2UI_Resize *plugin_resize_iface = nullptr;
+        const LV2UI_Show_Interface *show_iface = nullptr;
+        AudioPluginHostUiHostCallbacks host_callbacks{};
+        LV2UI_Resize host_resize{};
+        LV2UI_Port_Map port_map{};
+        LV2UI_Port_Subscribe port_subscribe{};
+        LV2_Extension_Data_Feature data_access{};
+        int32_t width = 640;
+        int32_t height = 480;
+        bool in_instantiate = false;
+        bool resized_during_instantiate = false;
+        std::vector<float> last_port_values;
+        std::vector<uint8_t> last_port_valid;
+    } ui_state{};
+
+    static void s_ui_write_function(LV2UI_Controller controller, uint32_t port_index, uint32_t buffer_size,
+                                    uint32_t port_protocol, const void *buffer);
+    static int s_ui_resize(LV2UI_Feature_Handle handle, int width, int height);
+    static uint32_t s_ui_port_index(LV2UI_Feature_Handle handle, const char *port_symbol);
+    static uint32_t s_ui_subscribe(LV2UI_Feature_Handle handle, uint32_t port_index, uint32_t protocol,
+                                   const LV2_Feature *const *features);
+    static uint32_t s_ui_unsubscribe(LV2UI_Feature_Handle handle, uint32_t port_index, uint32_t protocol,
+                                     const LV2_Feature *const *features);
+
+    const LilvUI *find_preferred_ui(LilvUIs **out_uis, bool &out_is_floating) const;
+    void push_control_ports_to_ui(bool force_all);
 
     void wire_worker_interface();
     void rt_deliver_worker_responses();
@@ -266,6 +316,16 @@ public:
 
     std::vector<std::string> get_presets() const;
     bool load_preset(const std::string &preset);
+
+    bool get_state(std::vector<uint8_t> &out_bytes);
+    bool set_state(const uint8_t *data, size_t size);
+
+    int has_ui() const;
+    bool open_ui(const char *window_api, void *parent_window, const AudioPluginHostUiHostCallbacks *callbacks,
+                 int32_t *out_width, int32_t *out_height, int *out_resizable);
+    void resize_ui(int32_t width, int32_t height);
+    void poll_ui();
+    void close_ui();
 
     void dump_info() const;
 };

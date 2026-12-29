@@ -1,25 +1,28 @@
 diff --git a/src/dylib.c b/src/dylib.c
-index 4c6c219..b8fdddc 100644
+index 4c6c219..8e294bc 100644
 --- a/src/dylib.c
 +++ b/src/dylib.c
-@@ -34,12 +34,20 @@ dylib_func(DylibLib* handle, const char* symbol)
+@@ -1,6 +1,10 @@
+ // Copyright 2020-2024 David Robillard <d@drobilla.net>
+ // SPDX-License-Identifier: ISC
  
- #else
- 
-+#define _GNU_SOURCE
- #  include <dlfcn.h>
-+#ifndef __APPLE__
-+#  include <link.h> 
++#ifndef _GNU_SOURCE
++#  define _GNU_SOURCE
 +#endif
++
+ #include "dylib.h"
  
+ #ifdef _WIN32
+@@ -39,7 +43,11 @@ dylib_func(DylibLib* handle, const char* symbol)
  void*
  dylib_open(const char* const filename, const unsigned flags)
  {
-+#ifdef __APPLE__
-   return dlopen(filename, flags == DYLIB_LAZY ? RTLD_LAZY : RTLD_NOW);
-+#else
-+  return dlmopen(LM_ID_NEWLM, filename, flags == DYLIB_LAZY ? RTLD_LAZY : RTLD_NOW);
+-  return dlopen(filename, flags == DYLIB_LAZY ? RTLD_LAZY : RTLD_NOW);
++  int mode = (flags == DYLIB_LAZY ? RTLD_LAZY : RTLD_NOW) | RTLD_LOCAL;
++#if defined(__GLIBC__) && defined(RTLD_DEEPBIND)
++  mode |= RTLD_DEEPBIND;
 +#endif
++  return dlopen(filename, mode);
  }
  
  int

@@ -111,6 +111,20 @@ func _on_ready(instance_name: String):
 	plugin.load_preset("Loud")
 	assert(is_equal_approx(plugin.get_input_parameter(0), 0.75), "Expected Loud preset gain=0.75")
 
+	var saved_state: PackedByteArray = plugin.get_state()
+	assert(saved_state.size() > 0, "Expected non-empty LV2 plugin state")
+
+	plugin.set_input_parameter(0, 0.1)
+	assert(is_equal_approx(plugin.get_input_parameter(0), 0.1), "Expected gain 0.1 before restore")
+
+	assert(plugin.set_state(saved_state), "Expected set_state() to succeed")
+	assert(
+		is_equal_approx(plugin.get_input_parameter(0), 0.75),
+		"Expected restored gain 0.75 after set_state()"
+	)
+
+	assert(not plugin.has_ui(), "Simple LV2 test plugin should not report a GUI")
+
 	plugin.note_on(0, 0, 64, 64)
 	plugin.note_off(0, 0, 64)
 

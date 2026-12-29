@@ -200,6 +200,72 @@ void lv2_inst_dump_info(void *user_data) {
     }
 }
 
+int lv2_inst_get_state(void *user_data, AudioPluginHostBlob *out_state) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    if (!inst || !out_state) {
+        return 0;
+    }
+    std::vector<uint8_t> bytes;
+    if (!inst->get_state(bytes)) {
+        return 0;
+    }
+    out_state->size = bytes.size();
+    out_state->data = nullptr;
+    if (!bytes.empty()) {
+        out_state->data = static_cast<uint8_t *>(std::malloc(bytes.size()));
+        if (!out_state->data) {
+            out_state->size = 0;
+            return 0;
+        }
+        std::memcpy(out_state->data, bytes.data(), bytes.size());
+    }
+    return 1;
+}
+
+void lv2_inst_free_state(void *, AudioPluginHostBlob *state) {
+    if (!state) {
+        return;
+    }
+    std::free(state->data);
+    state->data = nullptr;
+    state->size = 0;
+}
+
+int lv2_inst_set_state(void *user_data, const uint8_t *data, size_t size) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return (inst && inst->set_state(data, size)) ? 1 : 0;
+}
+
+int lv2_inst_has_ui(void *user_data) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return inst ? inst->has_ui() : AUDIO_PLUGIN_HOST_UI_NONE;
+}
+
+int lv2_inst_open_ui(void *user_data, const char *window_api, void *parent_window,
+                     const AudioPluginHostUiHostCallbacks *callbacks, int32_t *out_width, int32_t *out_height,
+                     int *out_resizable) {
+    auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data);
+    return (inst && inst->open_ui(window_api, parent_window, callbacks, out_width, out_height, out_resizable)) ? 1 : 0;
+}
+
+void lv2_inst_resize_ui(void *user_data, int32_t width, int32_t height) {
+    if (auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data)) {
+        inst->resize_ui(width, height);
+    }
+}
+
+void lv2_inst_poll_ui(void *user_data) {
+    if (auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data)) {
+        inst->poll_ui();
+    }
+}
+
+void lv2_inst_close_ui(void *user_data) {
+    if (auto *inst = static_cast<lv2_backend::Lv2Host *>(user_data)) {
+        inst->close_ui();
+    }
+}
+
 void lv2_inst_destroy(void *user_data) {
     delete static_cast<lv2_backend::Lv2Host *>(user_data);
 }
@@ -313,6 +379,14 @@ int lv2_backend_create_instance(void *user_data, double sample_rate, int32_t blo
     out_inst->load_preset = lv2_inst_load_preset;
     out_inst->dump_info = lv2_inst_dump_info;
     out_inst->destroy = lv2_inst_destroy;
+    out_inst->get_state = lv2_inst_get_state;
+    out_inst->free_state = lv2_inst_free_state;
+    out_inst->set_state = lv2_inst_set_state;
+    out_inst->has_ui = lv2_inst_has_ui;
+    out_inst->open_ui = lv2_inst_open_ui;
+    out_inst->resize_ui = lv2_inst_resize_ui;
+    out_inst->poll_ui = lv2_inst_poll_ui;
+    out_inst->close_ui = lv2_inst_close_ui;
     return 1;
 }
 

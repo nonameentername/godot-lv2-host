@@ -9,6 +9,21 @@
 #include <filesystem>
 #include <iostream>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <CoreGraphics/CoreGraphics.h>
+#include <dlfcn.h>
+#include <objc/message.h>
+#include <objc/objc.h>
+#include <objc/runtime.h>
+#else
+#include <dlfcn.h>
+#endif
+
 namespace lv2_backend {
 
 namespace {
@@ -347,6 +362,7 @@ void Lv2Host::clear_port_buffers() {
 }
 
 void Lv2Host::cleanup_instance() {
+    close_ui();
     deactivate();
     clear_port_buffers();
     worker.iface = nullptr;
@@ -769,30 +785,48 @@ int32_t Lv2Host::perform(int32_t p_frames) {
 
     rt_deliver_worker_responses();
 
-    // 1) Forge incoming MIDI into atom sequence input ports
+    // 1) Forge incoming MIDI and UI-to-DSP atom events into atom sequence input ports
+    std::deque<QueuedAtomEvent> local_ui_atoms;
+    {
+        std::lock_guard<std::mutex> lock(ui_atom_mutex);
+        local_ui_atoms.swap(ui_to_dsp_atoms);
+    }
+
     for (size_t i = 0; i < atom_inputs.size(); ++i) {
         AtomIn &atom_input = atom_inputs[i];
-        if (!atom_input.midi) {
-            continue;
-        }
         const uint32_t bytes = static_cast<uint32_t>(atom_input.buf.size() * sizeof(std::max_align_t));
         lv2_atom_forge_set_buffer(&atom_input.forge, reinterpret_cast<uint8_t *>(atom_input.buf.data()), bytes);
         LV2_Atom_Forge_Frame seq_frame;
         lv2_atom_forge_sequence_head(&atom_input.forge, &seq_frame, urids.atom_FrameTime);
 
-        std::deque<AudioPluginHostMidiEvent> local_events;
-        {
-            std::lock_guard<std::mutex> lock(midi_in_mutex);
-            if (i < midi_in_queues.size()) {
-                local_events.swap(midi_in_queues[i]);
+        if (atom_input.midi) {
+            std::deque<AudioPluginHostMidiEvent> local_events;
+            {
+                std::lock_guard<std::mutex> lock(midi_in_mutex);
+                if (i < midi_in_queues.size()) {
+                    local_events.swap(midi_in_queues[i]);
+                }
+            }
+            for (const auto &ev : local_events) {
+                const int32_t ev_frame = std::clamp<int32_t>(ev.frame, 0, frames - 1);
+                const uint32_t ev_size = static_cast<uint32_t>(std::clamp<int32_t>(ev.size, 1, 3));
+                lv2_atom_forge_frame_time(&atom_input.forge, ev_frame);
+                lv2_atom_forge_atom(&atom_input.forge, ev_size, urids.midi_MidiEvent);
+                lv2_atom_forge_write(&atom_input.forge, ev.data, ev_size);
             }
         }
-        for (const auto &ev : local_events) {
-            const int32_t ev_frame = std::clamp<int32_t>(ev.frame, 0, frames - 1);
-            const uint32_t ev_size = static_cast<uint32_t>(std::clamp<int32_t>(ev.size, 1, 3));
-            lv2_atom_forge_frame_time(&atom_input.forge, ev_frame);
-            lv2_atom_forge_atom(&atom_input.forge, ev_size, urids.midi_MidiEvent);
-            lv2_atom_forge_write(&atom_input.forge, ev.data, ev_size);
+
+        for (const auto &aev : local_ui_atoms) {
+            if (aev.port_index != atom_input.index || aev.data.size() < sizeof(LV2_Atom)) {
+                continue;
+            }
+            const auto *atom = reinterpret_cast<const LV2_Atom *>(aev.data.data());
+            if (sizeof(LV2_Atom) + atom->size > aev.data.size()) {
+                continue;
+            }
+            lv2_atom_forge_frame_time(&atom_input.forge, 0);
+            lv2_atom_forge_atom(&atom_input.forge, atom->size, atom->type);
+            lv2_atom_forge_write(&atom_input.forge, LV2_ATOM_BODY_CONST(atom), atom->size);
         }
 
         lv2_atom_forge_pop(&atom_input.forge, &seq_frame);
@@ -801,7 +835,7 @@ int32_t Lv2Host::perform(int32_t p_frames) {
 
     // 2) Reset atom output sequences to full capacity
     for (auto &atom_output : atom_outputs) {
-        if (!atom_output.midi) {
+        if (!atom_output.seq) {
             continue;
         }
         const uint32_t buf_bytes = static_cast<uint32_t>(atom_output.buf.size() * sizeof(std::max_align_t));
@@ -818,35 +852,43 @@ int32_t Lv2Host::perform(int32_t p_frames) {
     // 3) Run LV2 DSP
     lilv_instance_run(inst, static_cast<uint32_t>(frames));
 
-    // 4) Collect outgoing MIDI events
+    // 4) Collect outgoing MIDI and DSP-to-UI atom events
     for (size_t i = 0; i < atom_outputs.size(); ++i) {
         AtomOut &atom_output = atom_outputs[i];
-        if (!atom_output.midi || !atom_output.seq) {
+        if (!atom_output.seq) {
             continue;
         }
         auto *out_seq = atom_output.seq;
         if (out_seq->atom.size <= sizeof(LV2_Atom_Sequence_Body)) {
             continue;
         }
-        std::lock_guard<std::mutex> lock(midi_out_mutex);
-        if (i >= midi_out_queues.size()) {
-            continue;
-        }
         LV2_ATOM_SEQUENCE_FOREACH(out_seq, ev) {
-            if (ev->body.type != urids.midi_MidiEvent) {
-                continue;
+            if (atom_output.midi && ev->body.type == urids.midi_MidiEvent) {
+                const auto *body = reinterpret_cast<const uint8_t *>(LV2_ATOM_BODY(&ev->body));
+                if (body && ev->body.size > 0) {
+                    std::lock_guard<std::mutex> lock(midi_out_mutex);
+                    if (i < midi_out_queues.size()) {
+                        AudioPluginHostMidiEvent midi_event{};
+                        midi_event.frame = static_cast<int32_t>(ev->time.frames);
+                        midi_event.size = static_cast<int32_t>(std::min<uint32_t>(ev->body.size, 3u));
+                        for (int32_t j = 0; j < midi_event.size; ++j) {
+                            midi_event.data[j] = body[j];
+                        }
+                        midi_out_queues[i].push_back(midi_event);
+                    }
+                }
             }
-            const auto *body = reinterpret_cast<const uint8_t *>(LV2_ATOM_BODY(&ev->body));
-            if (!body || ev->body.size == 0) {
-                continue;
+            if (ui_state.open) {
+                const size_t total_size = sizeof(LV2_Atom) + ev->body.size;
+                const auto *raw = reinterpret_cast<const uint8_t *>(&ev->body);
+                std::lock_guard<std::mutex> lock(ui_atom_mutex);
+                if (dsp_to_ui_atoms.size() < 256) {
+                    QueuedAtomEvent q{};
+                    q.port_index = atom_output.index;
+                    q.data.assign(raw, raw + total_size);
+                    dsp_to_ui_atoms.push_back(std::move(q));
+                }
             }
-            AudioPluginHostMidiEvent midi_event{};
-            midi_event.frame = static_cast<int32_t>(ev->time.frames);
-            midi_event.size = static_cast<int32_t>(std::min<uint32_t>(ev->body.size, 3u));
-            for (int32_t j = 0; j < midi_event.size; ++j) {
-                midi_event.data[j] = body[j];
-            }
-            midi_out_queues[i].push_back(midi_event);
         }
     }
 
@@ -1183,6 +1225,7 @@ void Lv2Host::premap_common_uris() {
     urids.buf_seq = map_uri(LV2_BUF_SIZE__sequenceSize);
     urids.atom_Sequence = map_uri(LV2_ATOM__Sequence);
     urids.atom_FrameTime = map_uri(LV2_ATOM__frameTime);
+    urids.atom_eventTransfer = map_uri(LV2_ATOM__eventTransfer);
     urids.midi_MidiEvent = map_uri(LV2_MIDI__MidiEvent);
     urids.log_Error = map_uri(LV2_LOG__Error);
     urids.log_Warning = map_uri(LV2_LOG__Warning);
@@ -1295,6 +1338,591 @@ void Lv2Host::set_port_value_impl(const char *port_symbol, const void *value, ui
     if (port_index < port_buffers.size() && port_buffers[port_index]) {
         *port_buffers[port_index] = v;
     }
+}
+
+const void *Lv2Host::s_get_port_value(const char *port_symbol, void *user_data, uint32_t *size, uint32_t *type) {
+    auto *self = static_cast<Lv2Host *>(user_data);
+    return self ? self->get_port_value_impl(port_symbol, size, type) : nullptr;
+}
+
+const void *Lv2Host::get_port_value_impl(const char *port_symbol, uint32_t *size, uint32_t *type) const {
+    const uint32_t port_index = lookup_port_index_by_symbol(port_symbol);
+    if (port_index == UINT32_MAX || !plugin || port_index >= port_buffers.size() || !port_buffers[port_index]) {
+        return nullptr;
+    }
+    const LilvPort *cport = lilv_plugin_get_port_by_index(plugin, port_index);
+    if (!lilv_port_is_a(plugin, cport, CONTROL)) {
+        return nullptr;
+    }
+    if (size) {
+        *size = sizeof(float);
+    }
+    if (type) {
+        *type = urids.atom_Float;
+    }
+    return port_buffers[port_index];
+}
+
+// ===== State serialization (ABI v2) =====
+
+bool Lv2Host::get_state(std::vector<uint8_t> &out_bytes) {
+    out_bytes.clear();
+    if (!plugin || !inst || !world) {
+        return false;
+    }
+    LilvState *st =
+        lilv_state_new_from_instance(plugin, inst, &map, nullptr, nullptr, nullptr, nullptr, &Lv2Host::s_get_port_value,
+                                     this, LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE, features);
+    if (!st) {
+        return false;
+    }
+    char *ttl = lilv_state_to_string(world, &map, &unmap, st, "urn:audio-plugin-host:state", nullptr);
+    lilv_state_free(st);
+    if (!ttl) {
+        return false;
+    }
+    const size_t len = std::strlen(ttl);
+    out_bytes.assign(reinterpret_cast<const uint8_t *>(ttl), reinterpret_cast<const uint8_t *>(ttl) + len);
+    std::free(ttl);
+    return true;
+}
+
+bool Lv2Host::set_state(const uint8_t *data, size_t size) {
+    if (!plugin || !inst || !world || !data || size == 0) {
+        return false;
+    }
+    std::string ttl(reinterpret_cast<const char *>(data), size);
+    LilvState *st = lilv_state_new_from_string(world, &map, ttl.c_str());
+    if (!st) {
+        return false;
+    }
+    lilv_state_restore(st, inst, &Lv2Host::s_set_port_value, this, 0, features);
+    lilv_state_free(st);
+    if (ui_state.open) {
+        push_control_ports_to_ui(true);
+    }
+    return true;
+}
+
+// ===== Native UI (ABI v2) =====
+
+namespace {
+
+const char *native_lv2_ui_type_uri() {
+#if defined(_WIN32)
+    return LV2_UI__WindowsUI;
+#elif defined(__APPLE__)
+    return LV2_UI__CocoaUI;
+#else
+    return LV2_UI__X11UI;
+#endif
+}
+
+void close_ui_library(void *handle) {
+    if (!handle) {
+        return;
+    }
+#if defined(_WIN32)
+    FreeLibrary(static_cast<HMODULE>(handle));
+#else
+    dlclose(handle);
+#endif
+}
+
+bool query_native_widget_size(void *widget, int32_t &out_w, int32_t &out_h) {
+    if (!widget) {
+        return false;
+    }
+#if defined(_WIN32)
+    RECT rc{};
+    if (GetWindowRect(static_cast<HWND>(widget), &rc)) {
+        const int32_t w = static_cast<int32_t>(rc.right - rc.left);
+        const int32_t h = static_cast<int32_t>(rc.bottom - rc.top);
+        if (w > 0 && h > 0) {
+            out_w = w;
+            out_h = h;
+            return true;
+        }
+    }
+    return false;
+#elif defined(__APPLE__)
+    id view = static_cast<id>(widget);
+    SEL sel = sel_registerName("frame");
+#if defined(__x86_64__)
+    using SendRect = void (*)(CGRect *, id, SEL);
+    CGRect rect{};
+    reinterpret_cast<SendRect>(objc_msgSend_stret)(&rect, view, sel);
+#else
+    using SendRect = CGRect (*)(id, SEL);
+    CGRect rect = reinterpret_cast<SendRect>(objc_msgSend)(view, sel);
+#endif
+    const int32_t w = static_cast<int32_t>(rect.size.width);
+    const int32_t h = static_cast<int32_t>(rect.size.height);
+    if (w > 0 && h > 0) {
+        out_w = w;
+        out_h = h;
+        return true;
+    }
+    return false;
+#else
+    using XDisplay = struct _XDisplay;
+    using XWindow = unsigned long;
+    void *xlib = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
+    if (!xlib) {
+        xlib = dlopen("libX11.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (!xlib) {
+        return false;
+    }
+    auto fn_open = reinterpret_cast<XDisplay *(*)(const char *)>(dlsym(xlib, "XOpenDisplay"));
+    auto fn_close = reinterpret_cast<int (*)(XDisplay *)>(dlsym(xlib, "XCloseDisplay"));
+    auto fn_geom =
+        reinterpret_cast<int (*)(XDisplay *, XWindow, XWindow *, int *, int *, unsigned int *, unsigned int *,
+                                 unsigned int *, unsigned int *)>(dlsym(xlib, "XGetGeometry"));
+    bool ok = false;
+    if (fn_open && fn_close && fn_geom) {
+        if (XDisplay *dpy = fn_open(nullptr)) {
+            XWindow root = 0;
+            int x = 0, y = 0;
+            unsigned int w = 0, h = 0, bw = 0, depth = 0;
+            const XWindow win = static_cast<XWindow>(reinterpret_cast<uintptr_t>(widget));
+            if (fn_geom(dpy, win, &root, &x, &y, &w, &h, &bw, &depth) != 0 && w > 0 && h > 0) {
+                out_w = static_cast<int32_t>(w);
+                out_h = static_cast<int32_t>(h);
+                ok = true;
+            }
+            fn_close(dpy);
+        }
+    }
+    dlclose(xlib);
+    return ok;
+#endif
+}
+
+} // namespace
+
+const LilvUI *Lv2Host::find_preferred_ui(LilvUIs **out_uis, bool &out_is_floating) const {
+    out_is_floating = false;
+    if (out_uis) {
+        *out_uis = nullptr;
+    }
+    if (!plugin || !world) {
+        return nullptr;
+    }
+    LilvUIs *uis = lilv_plugin_get_uis(plugin);
+    if (!uis) {
+        return nullptr;
+    }
+
+    LilvNode *native_type = lilv_new_uri(world, native_lv2_ui_type_uri());
+    LilvNode *ext_data_pred = lilv_new_uri(world, LV2_CORE__extensionData);
+    LilvNode *show_iface_uri = lilv_new_uri(world, LV2_UI__showInterface);
+
+    const LilvUI *embedded_match = nullptr;
+    const LilvUI *floating_match = nullptr;
+
+    LILV_FOREACH(uis, i, uis) {
+        const LilvUI *ui = lilv_uis_get(uis, i);
+        if (!ui) {
+            continue;
+        }
+        if (!embedded_match && native_type && lilv_ui_is_a(ui, native_type)) {
+            embedded_match = ui;
+        }
+        if (!floating_match && ext_data_pred && show_iface_uri) {
+            const LilvNode *ui_uri = lilv_ui_get_uri(ui);
+            if (ui_uri && lilv_world_ask(world, ui_uri, ext_data_pred, show_iface_uri)) {
+                floating_match = ui;
+            }
+        }
+    }
+
+    if (native_type) {
+        lilv_node_free(native_type);
+    }
+    if (ext_data_pred) {
+        lilv_node_free(ext_data_pred);
+    }
+    if (show_iface_uri) {
+        lilv_node_free(show_iface_uri);
+    }
+
+    const LilvUI *chosen = embedded_match ? embedded_match : floating_match;
+    out_is_floating = (embedded_match == nullptr && floating_match != nullptr);
+
+    if (chosen && out_uis) {
+        *out_uis = uis;
+    } else {
+        lilv_uis_free(uis);
+    }
+    return chosen;
+}
+
+int Lv2Host::has_ui() const {
+    bool is_floating = false;
+    const LilvUI *ui = find_preferred_ui(nullptr, is_floating);
+    if (!ui) {
+        return AUDIO_PLUGIN_HOST_UI_NONE;
+    }
+    return is_floating ? AUDIO_PLUGIN_HOST_UI_FLOATING : AUDIO_PLUGIN_HOST_UI_EMBEDDED;
+}
+
+void Lv2Host::s_ui_write_function(LV2UI_Controller controller, uint32_t port_index, uint32_t buffer_size,
+                                  uint32_t port_protocol, const void *buffer) {
+    auto *self = static_cast<Lv2Host *>(controller);
+    if (!self || !buffer || buffer_size == 0) {
+        return;
+    }
+
+    if (port_protocol == 0 && buffer_size == sizeof(float)) {
+        if (port_index < self->port_buffers.size() && self->port_buffers[port_index]) {
+            float val = 0.0f;
+            std::memcpy(&val, buffer, sizeof(float));
+            *self->port_buffers[port_index] = val;
+            if (port_index < self->ui_state.last_port_values.size()) {
+                self->ui_state.last_port_values[port_index] = val;
+                self->ui_state.last_port_valid[port_index] = 1;
+            }
+        }
+        return;
+    }
+
+    if (port_protocol == self->urids.atom_eventTransfer && buffer_size >= sizeof(LV2_Atom)) {
+        const auto *atom = static_cast<const LV2_Atom *>(buffer);
+        if (sizeof(LV2_Atom) + atom->size > buffer_size) {
+            return;
+        }
+        const auto *raw = static_cast<const uint8_t *>(buffer);
+        std::lock_guard<std::mutex> lock(self->ui_atom_mutex);
+        if (self->ui_to_dsp_atoms.size() < 256) {
+            QueuedAtomEvent q{};
+            q.port_index = port_index;
+            q.data.assign(raw, raw + sizeof(LV2_Atom) + atom->size);
+            self->ui_to_dsp_atoms.push_back(std::move(q));
+        }
+    }
+}
+
+int Lv2Host::s_ui_resize(LV2UI_Feature_Handle handle, int width, int height) {
+    auto *self = static_cast<Lv2Host *>(handle);
+    if (!self || width <= 0 || height <= 0) {
+        return 1;
+    }
+    self->ui_state.width = width;
+    self->ui_state.height = height;
+    if (self->ui_state.in_instantiate) {
+        self->ui_state.resized_during_instantiate = true;
+    } else if (self->ui_state.host_callbacks.request_resize) {
+        self->ui_state.host_callbacks.request_resize(self->ui_state.host_callbacks.host_data, width, height);
+    }
+    return 0;
+}
+
+uint32_t Lv2Host::s_ui_port_index(LV2UI_Feature_Handle handle, const char *port_symbol) {
+    auto *self = static_cast<Lv2Host *>(handle);
+    if (!self || !port_symbol) {
+        return LV2UI_INVALID_PORT_INDEX;
+    }
+    const uint32_t idx = self->lookup_port_index_by_symbol(port_symbol);
+    return (idx == UINT32_MAX) ? LV2UI_INVALID_PORT_INDEX : idx;
+}
+
+uint32_t Lv2Host::s_ui_subscribe(LV2UI_Feature_Handle, uint32_t, uint32_t, const LV2_Feature *const *) {
+    return 0;
+}
+
+uint32_t Lv2Host::s_ui_unsubscribe(LV2UI_Feature_Handle, uint32_t, uint32_t, const LV2_Feature *const *) {
+    return 0;
+}
+
+void Lv2Host::push_control_ports_to_ui(bool force_all) {
+    if (!ui_state.open || !ui_state.desc || !ui_state.desc->port_event || !ui_state.handle) {
+        return;
+    }
+    for (uint32_t port_idx : control_scalar_ports) {
+        if (port_idx >= port_buffers.size() || !port_buffers[port_idx]) {
+            continue;
+        }
+        const float cur = *port_buffers[port_idx];
+        if (port_idx < ui_state.last_port_values.size()) {
+            if (!force_all && ui_state.last_port_valid[port_idx] && ui_state.last_port_values[port_idx] == cur) {
+                continue;
+            }
+            ui_state.last_port_values[port_idx] = cur;
+            ui_state.last_port_valid[port_idx] = 1;
+        }
+        ui_state.desc->port_event(ui_state.handle, port_idx, sizeof(float), 0, &cur);
+    }
+}
+
+bool Lv2Host::open_ui(const char *window_api, void *parent_window, const AudioPluginHostUiHostCallbacks *callbacks,
+                      int32_t *out_width, int32_t *out_height, int *out_resizable) {
+    (void)window_api;
+    if (!plugin || !inst || !world) {
+        return false;
+    }
+    if (ui_state.open) {
+        return true;
+    }
+
+    LilvUIs *uis = nullptr;
+    bool is_floating = false;
+    const LilvUI *ui = find_preferred_ui(&uis, is_floating);
+    if (!ui || !uis) {
+        return false;
+    }
+
+    const LilvNode *ui_uri_node = lilv_ui_get_uri(ui);
+    const LilvNode *bundle_uri_node = lilv_ui_get_bundle_uri(ui);
+    const LilvNode *binary_uri_node = lilv_ui_get_binary_uri(ui);
+    if (!ui_uri_node || !bundle_uri_node || !binary_uri_node) {
+        lilv_uis_free(uis);
+        return false;
+    }
+
+    const std::string ui_uri_str = to_string_safe(lilv_node_as_uri(ui_uri_node));
+    char *bundle_cstr = lilv_file_uri_parse(lilv_node_as_uri(bundle_uri_node), nullptr);
+    char *binary_cstr = lilv_file_uri_parse(lilv_node_as_uri(binary_uri_node), nullptr);
+    const std::string bundle_path = to_string_safe(bundle_cstr);
+    const std::string binary_path = to_string_safe(binary_cstr);
+    if (bundle_cstr) {
+        lilv_free(bundle_cstr);
+    }
+    if (binary_cstr) {
+        lilv_free(binary_cstr);
+    }
+
+    // Check if the UI declares ui:noUserResize in its TTL
+    bool no_user_resize = false;
+    LilvNode *opt_feat_pred = lilv_new_uri(world, LV2_CORE__optionalFeature);
+    LilvNode *req_feat_pred = lilv_new_uri(world, LV2_CORE__requiredFeature);
+    LilvNode *no_resize_uri = lilv_new_uri(world, LV2_UI__noUserResize);
+    if (no_resize_uri) {
+        if ((opt_feat_pred && lilv_world_ask(world, ui_uri_node, opt_feat_pred, no_resize_uri)) ||
+            (req_feat_pred && lilv_world_ask(world, ui_uri_node, req_feat_pred, no_resize_uri))) {
+            no_user_resize = true;
+        }
+        lilv_node_free(no_resize_uri);
+    }
+    if (opt_feat_pred) {
+        lilv_node_free(opt_feat_pred);
+    }
+    if (req_feat_pred) {
+        lilv_node_free(req_feat_pred);
+    }
+
+    lilv_uis_free(uis);
+
+    if (binary_path.empty()) {
+        return false;
+    }
+
+#if defined(_WIN32)
+    void *lib = static_cast<void *>(LoadLibraryExA(binary_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH));
+    if (!lib) {
+        std::fprintf(stderr, "LV2 UI: LoadLibrary failed for '%s'\n", binary_path.c_str());
+        return false;
+    }
+    auto desc_fn =
+        reinterpret_cast<LV2UI_DescriptorFunction>(GetProcAddress(static_cast<HMODULE>(lib), "lv2ui_descriptor"));
+#else
+    void *lib = dlopen(binary_path.c_str(), RTLD_LOCAL | RTLD_NOW);
+    if (!lib) {
+        std::fprintf(stderr, "LV2 UI: dlopen failed for '%s': %s\n", binary_path.c_str(), dlerror());
+        return false;
+    }
+    auto desc_fn = reinterpret_cast<LV2UI_DescriptorFunction>(dlsym(lib, "lv2ui_descriptor"));
+#endif
+    if (!desc_fn) {
+        close_ui_library(lib);
+        return false;
+    }
+
+    const LV2UI_Descriptor *matched_desc = nullptr;
+    for (uint32_t idx = 0;; ++idx) {
+        const LV2UI_Descriptor *d = desc_fn(idx);
+        if (!d) {
+            break;
+        }
+        if (d->URI && ui_uri_str == d->URI) {
+            matched_desc = d;
+            break;
+        }
+    }
+    if (!matched_desc || !matched_desc->instantiate) {
+        close_ui_library(lib);
+        return false;
+    }
+
+    ui_state = UiState{};
+    ui_state.lib_handle = lib;
+    ui_state.desc = matched_desc;
+    ui_state.floating = is_floating;
+    if (callbacks) {
+        ui_state.host_callbacks = *callbacks;
+    }
+    ui_state.host_resize.handle = this;
+    ui_state.host_resize.ui_resize = &Lv2Host::s_ui_resize;
+    ui_state.port_map.handle = this;
+    ui_state.port_map.port_index = &Lv2Host::s_ui_port_index;
+    ui_state.port_subscribe.handle = this;
+    ui_state.port_subscribe.subscribe = &Lv2Host::s_ui_subscribe;
+    ui_state.port_subscribe.unsubscribe = &Lv2Host::s_ui_unsubscribe;
+    ui_state.data_access.data_access = desc ? desc->extension_data : nullptr;
+
+    LV2_Feature ui_feat_parent{LV2_UI__parent, parent_window};
+    LV2_Feature ui_feat_resize{LV2_UI__resize, &ui_state.host_resize};
+    LV2_Feature ui_feat_port_map{LV2_UI__portMap, &ui_state.port_map};
+    LV2_Feature ui_feat_port_sub{LV2_UI__portSubscribe, &ui_state.port_subscribe};
+    LV2_Feature ui_feat_idle{LV2_UI__idleInterface, nullptr};
+    LV2_Feature ui_feat_instance{LV2_INSTANCE_ACCESS_URI, lilv_instance_get_handle(inst)};
+    LV2_Feature ui_feat_data{LV2_DATA_ACCESS_URI, &ui_state.data_access};
+
+    std::vector<const LV2_Feature *> ui_features;
+    ui_features.push_back(&feat_map);
+    ui_features.push_back(&feat_unmap);
+    ui_features.push_back(&feat_opts);
+    ui_features.push_back(&feat_log);
+    ui_features.push_back(&ui_feat_instance);
+    if (ui_state.data_access.data_access) {
+        ui_features.push_back(&ui_feat_data);
+    }
+    if (!is_floating && parent_window != nullptr) {
+        ui_features.push_back(&ui_feat_parent);
+    }
+    ui_features.push_back(&ui_feat_resize);
+    ui_features.push_back(&ui_feat_port_map);
+    ui_features.push_back(&ui_feat_port_sub);
+    ui_features.push_back(&ui_feat_idle);
+    ui_features.push_back(nullptr);
+
+    const char *plugin_uri_cstr = lilv_node_as_uri(lilv_plugin_get_uri(plugin));
+    ui_state.in_instantiate = true;
+    ui_state.resized_during_instantiate = false;
+    ui_state.handle =
+        matched_desc->instantiate(matched_desc, plugin_uri_cstr, bundle_path.c_str(), &Lv2Host::s_ui_write_function,
+                                  this, &ui_state.widget, ui_features.data());
+    ui_state.in_instantiate = false;
+
+    if (!ui_state.handle) {
+        close_ui_library(lib);
+        ui_state = UiState{};
+        return false;
+    }
+
+    if (!is_floating && !ui_state.resized_during_instantiate && ui_state.widget != nullptr) {
+        int32_t qw = 0;
+        int32_t qh = 0;
+        if (query_native_widget_size(ui_state.widget, qw, qh)) {
+            ui_state.width = qw;
+            ui_state.height = qh;
+        }
+    }
+
+    if (matched_desc->extension_data) {
+        ui_state.idle_iface =
+            static_cast<const LV2UI_Idle_Interface *>(matched_desc->extension_data(LV2_UI__idleInterface));
+        ui_state.plugin_resize_iface = static_cast<const LV2UI_Resize *>(matched_desc->extension_data(LV2_UI__resize));
+        ui_state.show_iface =
+            static_cast<const LV2UI_Show_Interface *>(matched_desc->extension_data(LV2_UI__showInterface));
+    }
+
+    if (is_floating && ui_state.show_iface && ui_state.show_iface->show) {
+        if (ui_state.show_iface->show(ui_state.handle) != 0) {
+            if (matched_desc->cleanup) {
+                matched_desc->cleanup(ui_state.handle);
+            }
+            close_ui_library(lib);
+            ui_state = UiState{};
+            return false;
+        }
+    }
+
+    ui_state.last_port_values.assign(num_ports, 0.0f);
+    ui_state.last_port_valid.assign(num_ports, 0);
+    ui_state.open = true;
+
+    push_control_ports_to_ui(true);
+
+    if (out_width) {
+        *out_width = ui_state.width;
+    }
+    if (out_height) {
+        *out_height = ui_state.height;
+    }
+    if (out_resizable) {
+        *out_resizable = (!no_user_resize && ui_state.plugin_resize_iface != nullptr) ? 1 : 0;
+    }
+
+    return true;
+}
+
+void Lv2Host::resize_ui(int32_t width, int32_t height) {
+    if (!ui_state.open || width <= 0 || height <= 0) {
+        return;
+    }
+    ui_state.width = width;
+    ui_state.height = height;
+    if (ui_state.plugin_resize_iface && ui_state.plugin_resize_iface->ui_resize) {
+        ui_state.plugin_resize_iface->ui_resize(ui_state.handle, width, height);
+    }
+}
+
+void Lv2Host::poll_ui() {
+    if (!ui_state.open || !ui_state.handle) {
+        return;
+    }
+
+    push_control_ports_to_ui(false);
+
+    if (ui_state.desc && ui_state.desc->port_event) {
+        std::deque<QueuedAtomEvent> local_atoms;
+        {
+            std::lock_guard<std::mutex> lock(ui_atom_mutex);
+            local_atoms.swap(dsp_to_ui_atoms);
+        }
+        for (const auto &aev : local_atoms) {
+            ui_state.desc->port_event(ui_state.handle, aev.port_index, static_cast<uint32_t>(aev.data.size()),
+                                      urids.atom_eventTransfer, aev.data.data());
+        }
+    }
+
+    if (ui_state.idle_iface && ui_state.idle_iface->idle) {
+        if (ui_state.idle_iface->idle(ui_state.handle) != 0) {
+            if (ui_state.host_callbacks.request_close) {
+                ui_state.host_callbacks.request_close(ui_state.host_callbacks.host_data);
+            }
+        }
+    }
+}
+
+void Lv2Host::close_ui() {
+    if (!ui_state.open && !ui_state.handle && !ui_state.lib_handle) {
+        return;
+    }
+    ui_state.open = false;
+
+    if (ui_state.handle) {
+        if (ui_state.floating && ui_state.show_iface && ui_state.show_iface->hide) {
+            ui_state.show_iface->hide(ui_state.handle);
+        }
+        if (ui_state.desc && ui_state.desc->cleanup) {
+            ui_state.desc->cleanup(ui_state.handle);
+        }
+        ui_state.handle = nullptr;
+    }
+    if (ui_state.lib_handle) {
+        close_ui_library(ui_state.lib_handle);
+        ui_state.lib_handle = nullptr;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(ui_atom_mutex);
+        ui_to_dsp_atoms.clear();
+        dsp_to_ui_atoms.clear();
+    }
+
+    ui_state = UiState{};
 }
 
 } // namespace lv2_backend

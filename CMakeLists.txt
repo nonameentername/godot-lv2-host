@@ -79,6 +79,8 @@ target_link_libraries(audio_plugin_host_lv2 PRIVATE
 
 if(UNIX AND NOT APPLE)
     target_link_libraries(audio_plugin_host_lv2 PRIVATE ${CMAKE_DL_LIBS})
+elseif(APPLE)
+    target_link_libraries(audio_plugin_host_lv2 PRIVATE objc)
 endif()
 
 if(MINGW)
